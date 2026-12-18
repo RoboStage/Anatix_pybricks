@@ -122,7 +122,11 @@ td.r, th.r { text-align: right; }
       <dt>Programa</dt><dd id="iProg">—</dd>
       <dt>Robô</dt><dd id="iRobo">—</dd>
       <dt>Placa</dt><dd id="iPlaca">—</dd>
-      <dt>Frames</dt><dd id="iFrames">0</dd>
+      <dt>Protocolo</dt><dd id="iProto">—</dd>
+      <dt>Sessão</dt><dd id="iSess">—</dd>
+      <dt>Pacotes</dt><dd id="iFrames">0</dd>
+      <dt>Latência</dt><dd id="iLat">—</dd>
+      <dt>Perdidos</dt><dd id="iLost">0</dd>
     </dl>
   </section>
 
@@ -182,7 +186,7 @@ td.r, th.r { text-align: right; }
     <h2>Console</h2>
     <div id="console"></div>
     <form class="send" id="sendForm">
-      <input id="sendIn" placeholder="enviar linha para o stdin do hub (ex.: ANX HELLO)" autocomplete="off">
+      <input id="sendIn" placeholder="enviar linha para o stdin do hub (ex.: ATP HELLO)" autocomplete="off">
       <button type="submit" id="bSend" disabled>Enviar</button>
     </form>
   </section>
@@ -302,10 +306,18 @@ class UsbTransport extends Transport {
 }
 
 // ============================================================================
-// Protocolo Anatix v1
+// Protocolos Anatix: ATP 1.0 (JSON) e v1 ($ANX)
 // ============================================================================
+const ATP_TYPES = ["hello", "schema", "metadata", "telemetry", "event", "session_start", "session_end", "heartbeat", "ping", "pong"];
 function parseLine(line) {
   line = line.replace(/\r$/, "");
+  if (line.startsWith("{")) {
+    let p;
+    try { p = JSON.parse(line); } catch (e) { return { kind: "invalid" }; }
+    if (!p || !String(p.protocol || "").startsWith("atp/1.") || !ATP_TYPES.includes(p.type)
+        || !Number.isInteger(p.sequence) || !Number.isInteger(p.timestamp)) return { kind: "invalid" };
+    return { kind: "atp", p };
+  }
   const i = line.indexOf("$ANX,");
   if (i < 0) return { kind: "console", text: line };
   const j = line.lastIndexOf("*");
@@ -337,6 +349,10 @@ let loopHist = [], loopLast = null;
 let sections = new Map(), states = new Map(), events = [];
 let csvRows = [];
 let robotNow = 0;
+// ATP: protocolo em uso, saúde da conexão e sessão
+let proto = "atp", runSince = 0, pingId = 0, pings = new Map(), latency = null;
+let lastSeq = null, lost = 0, dups = 0, session = null, schema = new Map();
+const P = () => (proto === "atp" ? "ATP " : "ANX ");
 
 function log(text, cls) {
   const c = $("console");
@@ -363,6 +379,7 @@ function setStatus() {
 }
 
 function resetData() {
+  lost = 0; dups = 0;
   metrics.clear(); selected = []; loopHist = []; loopLast = null; sections.clear(); states.clear(); events = [];
   $("metrics").innerHTML = '<div class="empty">As métricas de anx.value() aparecem aqui.</div>';
   renderLists();
@@ -376,7 +393,11 @@ function onEvent(data) {
     running = !!(flags & FLAG_RUNNING);
     tr.selectedSlot = data.length >= 7 ? data[6] : 0;
     $("iProg").textContent = running ? "rodando" : "parado";
-    if (running && !was) { log("programa iniciado", "sys"); ping(); }
+    if (running && !was) {
+      log("programa iniciado", "sys");
+      proto = "atp"; runSince = Date.now(); hello = null; lastSeq = null; session = null;
+      ping();
+    }
     if (!running && was) log("programa parado", "sys");
     setStatus();
   } else if (data[0] === EVT_STDOUT) {
@@ -392,6 +413,7 @@ function onEvent(data) {
 
 function handleLine(line) {
   const f = parseLine(line);
+  if (f.kind === "atp") return handleAtp(f.p);
   if (f.kind === "console") { if (f.text.trim()) log(f.text); return; }
   if (f.kind === "invalid") { invalid++; return; }
   frames++; lastFrameAt = Date.now(); robotNow = f.ms;
@@ -404,7 +426,7 @@ function handleLine(line) {
         $("rate").value = ["100", "250", "500", "1000"].includes(fl[3]) ? fl[3] : $("rate").value;
         log("anatix conectado: " + fl[1] + " (" + fl[2] + ", protocolo v" + fl[0] + ")", "sys");
         if (metrics.size && metrics.values().next().value.pts.at(-1)?.[0] > f.ms) resetData(); // robô reiniciou
-        tr.writeStdin("ANX BW " + BANDWIDTH[tr.kind] + "\n").catch(() => {});
+        tr.writeStdin(P() + "BW " + BANDWIDTH[tr.kind] + "\n").catch(() => {});
       }
       break;
     case "V": {
@@ -427,6 +449,80 @@ function handleLine(line) {
   }
 }
 
+// Pacote ATP 1.0 -> mesmo painel, mais sessão e saúde da conexão.
+function handleAtp(p) {
+  const ms = p.timestamp;
+  // Saúde: duplicados, lacunas (viram buraco no gráfico) e reinício.
+  if (p.type === "hello") {
+    if (lastSeq !== null && ms < robotNow) { log("o robô reiniciou", "sys"); resetData(); }
+    lastSeq = null;
+  } else if (lastSeq !== null) {
+    if (p.sequence <= lastSeq && p.sequence > lastSeq - 64) { dups++; return; }
+    if (p.sequence > lastSeq + 1) {
+      lost += p.sequence - lastSeq - 1;
+      for (const [, m] of metrics) if (!paused) m.pts.push([ms, NaN]);   // dados ausentes: lacuna
+    }
+  }
+  lastSeq = p.sequence;
+  frames++; lastFrameAt = Date.now(); robotNow = ms;
+  switch (p.type) {
+    case "hello":
+      proto = "atp";
+      hello = { robo: p.deviceId, placa: p.board, periodo: String(p.heartbeatMs) };
+      $("iRobo").textContent = p.deviceId; $("iPlaca").textContent = p.board || "—";
+      $("rate").value = ["100", "250", "500", "1000"].includes(hello.periodo) ? hello.periodo : $("rate").value;
+      log("anatix conectado: " + p.deviceId + " (" + (p.board || "?") + ", " + p.protocol + ", " + (p.sdk || "?") + ")", "sys");
+      tr.writeStdin("ATP BW " + BANDWIDTH[tr.kind] + "\n").catch(() => {});
+      if (p.session) session = { name: p.session, id: p.sessionId };
+      break;
+    case "telemetry":
+      for (const [k, v] of Object.entries(p.data)) {
+        if (typeof v === "string") { states.set(k, [v, ms]); csv(ms, "S", k, v); continue; }
+        const n = v === null ? NaN : typeof v === "boolean" ? (v ? 1 : 0) : Number(v);
+        addMetric(k, ms, n);
+        csv(ms, "V", k, v === null ? "" : v);
+      }
+      break;
+    case "event": {
+      const who = p.level + (p.name ? " · " + p.name : "");
+      const what = [p.message, p.value].filter((x) => x !== undefined && x !== null && x !== "").join(" · ");
+      events.unshift([ms, who, what || "0", p.level]); events.length = Math.min(events.length, 200);
+      if (p.level === "state" && p.name) states.set(p.name, [String(p.value), ms]);
+      if (p.level === "error" || p.level === "warning") log("» [" + p.level + "] " + (p.name ? p.name + ": " : "") + (what || ""), "anx");
+      csv(ms, "E", who, what);
+      break;
+    }
+    case "heartbeat": {
+      const lp = p.loop || {};
+      if (lp.hz !== undefined) {
+        loopLast = { hz: lp.hz, avg: lp.avgUs, mx: lp.maxUs, ram: p.ram, drops: p.drops };
+        loopHist.push(lp.hz); if (loopHist.length > 120) loopHist.shift();
+        csv(ms, "L", "loop_hz", lp.hz);
+      }
+      for (const [k, s] of Object.entries(p.sections || {})) sections.set(k, [s.count, s.avgUs, s.maxUs]);
+      break;
+    }
+    case "pong": {
+      const t0 = pings.get(p.id);
+      if (t0 !== undefined) { pings.delete(p.id); const d = performance.now() - t0; latency = latency === null ? d : 0.8 * latency + 0.2 * d; }
+      break;
+    }
+    case "schema": for (const v of p.variables || []) schema.set(v.key, v); break;
+    case "metadata": log("metadados: " + Object.entries(p.data).map(([k, v]) => k + "=" + v).join(", "), "sys"); break;
+    case "session_start":
+      session = { name: p.name, id: p.sessionId };
+      log("sessão iniciada: " + p.name + " (" + p.sessionId + ")", "sys");
+      csv(ms, "SESSION", "start", p.name);
+      break;
+    case "session_end":
+      log("sessão encerrada: " + (session ? session.name : p.sessionId) + " · " + p.result + " · " + (p.duration / 1000).toFixed(1) + " s · "
+          + p.samples + " amostras · " + p.events + " eventos", "sys");
+      csv(ms, "SESSION", "end", p.result);
+      session = null;
+      break;
+  }
+}
+
 function csv(ms, t, name, v) { if (csvRows.length < 300000) csvRows.push([(Date.now() / 1000).toFixed(3), ms, t, name, v]); }
 
 function addMetric(name, ms, v) {
@@ -436,14 +532,16 @@ function addMetric(name, ms, v) {
     const el = document.createElement("div");
     el.className = "metric";
     el.innerHTML = '<div class="n"></div><div class="v">—</div><canvas></canvas>';
-    el.querySelector(".n").textContent = name;
+    const decl = schema.get(name);
+    el.querySelector(".n").textContent = decl && decl.unit ? name + " (" + decl.unit + ")" : name;
+    if (decl && decl.label) el.title = decl.label;
     el.addEventListener("click", () => toggleSelect(name));
     // ordem alfabética
     const after = [...metrics.keys()].sort().find((k) => k > name);
     $("metrics").insertBefore(el, after ? metrics.get(after).el : null);
     m = { pts: [], last: v, el, spark: el.querySelector("canvas"), valEl: el.querySelector(".v") };
     metrics.set(name, m);
-    if (selected.length < 2 && !name.startsWith("hub_")) toggleSelect(name);
+    if (selected.length < 2 && !name.startsWith("hub_") && !name.startsWith("hub.")) toggleSelect(name);
   }
   if (!paused) { m.pts.push([ms, v]); if (m.pts.length > MAX_POINTS) m.pts.splice(0, m.pts.length - MAX_POINTS); }
   m.last = v;
@@ -524,7 +622,11 @@ function drawChart() {
 }
 
 function renderLists() {
-  $("iFrames").textContent = frames + (invalid ? "  (" + invalid + " inválidos)" : "");
+  $("iFrames").textContent = frames + (invalid ? "  (" + invalid + " inválidos)" : "") + (dups ? "  (" + dups + " duplicados)" : "");
+  $("iProto").textContent = !tr ? "—" : proto === "atp" ? "ATP 1.0" : "v1 ($ANX)";
+  $("iLat").textContent = latency === null ? "—" : latency.toFixed(0) + " ms";
+  $("iLost").textContent = lost; $("iLost").style.color = lost ? css("--warn") : "";
+  $("iSess").textContent = session ? session.name : "—";
   if (loopLast) {
     $("lHz").innerHTML = loopLast.hz + "<small>loops/s</small>";
     $("lAvg").textContent = msTxt(loopLast.avg); $("lMax").textContent = msTxt(loopLast.mx);
@@ -561,7 +663,20 @@ requestAnimationFrame(frame);
 
 // ---- conexão ---------------------------------------------------------------
 async function ping() {
-  if (tr && running) { try { await tr.writeStdin("ANX PING\n"); } catch (e) {} }
+  if (!(tr && running)) return;
+  // Biblioteca antiga (0.1.x) não responde ao ATP: depois de 3 s, cai para o v1.
+  if (proto === "atp" && !hello && Date.now() - runSince > 3000) {
+    proto = "v1";
+    log("o robô não respondeu ao ATP; usando o protocolo v1 (anatix.py anterior à 0.2.0?)", "sys");
+  }
+  let line = "ANX PING";
+  if (proto === "atp") {
+    pingId = (pingId + 1) % 2147483647;
+    pings.set(pingId, performance.now());
+    if (pings.size > 32) pings.delete(pings.keys().next().value);
+    line = "ATP PING " + pingId;
+  }
+  try { await tr.writeStdin(line + "\n"); } catch (e) {}
 }
 
 async function connect(kind) {
@@ -593,11 +708,11 @@ function warn(msg) { const w = $("warn"); w.textContent = msg; w.style.display =
 
 $("bBle").onclick = () => connect("ble");
 $("bUsb").onclick = () => connect("usb");
-$("bOff").onclick = async () => { if (!tr) return; try { if (running) await tr.writeStdin("ANX STOP\n"); } catch (e) {} await tr.disconnect(); };
+$("bOff").onclick = async () => { if (!tr) return; try { if (running) await tr.writeStdin(P() + "STOP\n"); } catch (e) {} await tr.disconnect(); };
 $("bRun").onclick = () => tr && tr.command(tr.slots ? [CMD_START, tr.selectedSlot || 0] : [CMD_START]).catch((e) => log("não iniciou: " + e.message, "sys"));
 $("bStop").onclick = () => tr && tr.command([CMD_STOP]).catch(() => {});
-$("rate").onchange = () => tr && running && tr.writeStdin("ANX RATE " + $("rate").value + "\n");
-$("bReset").onclick = () => { if (tr && running) tr.writeStdin("ANX RESET\n"); sections.clear(); loopHist = []; };
+$("rate").onchange = () => tr && running && tr.writeStdin(P() + "RATE " + $("rate").value + "\n");
+$("bReset").onclick = () => { if (tr && running) tr.writeStdin(P() + "RESET\n"); sections.clear(); loopHist = []; };
 $("bPause").onclick = () => { paused = !paused; $("bPause").textContent = paused ? "Continuar" : "Pausar"; };
 $("sendForm").onsubmit = (e) => { e.preventDefault(); const v = $("sendIn").value; if (!v || !tr) return; tr.writeStdin(v + "\n"); log("← " + v, "sys"); $("sendIn").value = ""; };
 $("bCsv").onclick = () => {
