@@ -1,5 +1,9 @@
 # Protocolo Anatix — versão 1 (Pybricks)
 
+> A partir da 0.2.0 a biblioteca também fala o **Anatix Telemetry Protocol (ATP 1.0)**, em JSON, com sessões,
+> schema, eventos com nível e saúde da conexão: veja [ATP.md](ATP.md). O transporte descrito abaixo vale para os
+> dois. O robô usa este protocolo sempre que o computador envia `ANX PING`.
+
 As mensagens são **idênticas** às da versão Arduino: texto ASCII, uma por linha.
 Um leitor feito para o Anatix do Arduino entende o Anatix do Pybricks sem mudanças;
 só o **transporte** (como os bytes chegam ao computador) é diferente.
@@ -68,7 +72,7 @@ Dentro desse transporte:
 | evento status | `00 <flags uint32 LE> <programa> <slot>`; bit 6 = programa rodando |
 | evento stdout | `01 <bytes…>` → junte e quebre em linhas |
 
-Só envie `ANX PING` enquanto o bit 6 (programa rodando) estiver ligado.
+Só envie `ANX PING` (ou `ATP PING`) enquanto o bit 6 (programa rodando) estiver ligado.
 
 ## Leitura de referência (pseudocódigo)
 
